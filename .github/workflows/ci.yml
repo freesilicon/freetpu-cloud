@@ -1,0 +1,93 @@
+name: FreeTPU Cloud CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-build-and-test:
+    name: Host Build & Mock Self-Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build python3-numpy
+
+      - name: Configure & test freetile
+        run: |
+          cmake -S freetile -B build-freetile -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-freetile -j"$(nproc)"
+          ctest --test-dir build-freetile --output-on-failure
+
+      - name: Configure & test libopentpu (Host Mock)
+        run: |
+          cmake -S libopentpu -B build-opentpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-opentpu -j"$(nproc)"
+          ctest --test-dir build-opentpu --output-on-failure
+
+      - name: Configure & test llama-cpp-cloudtpu (Host Mock PJRT)
+        run: |
+          cmake -S llama-cpp-cloudtpu -B build-cloudtpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cloudtpu -j"$(nproc)"
+          ctest --test-dir build-cloudtpu --output-on-failure
+
+      - name: Run Cloud TPU ops, router & tooling self-tests
+        run: |
+          python3 tools/select_tree_lut.py --self-test
+          python3 tools/test_select_tree_lut.py -v
+          python3 tools/colab_tpu_bench.py --self-test
+          python3 tools/colab_fleet.py --self-test
+          python3 tools/test_colab_fleet.py -v
+          python3 tools/kv_breakeven_bench.py --self-test
+          python3 tools/test_kv_breakeven_bench.py -v
+          python3 ops/tpu-exporter/test_tpu_exporter.py -v
+          python3 ops/tpu-cdi/test_freetpu_cdi.py -v
+          for s in tools/ironwood-day1/*.sh; do bash -n "$s"; done
+          python3 tools/ironwood-day1/test_ironwood_day1.py -v
+          python3 router/freetpu_router.py --self-test --verbose
+          python3 router/freetpu_router.py --check-config --config router/examples/hybrid-pixel-cloud.json
+          python3 router/freetpu_router.py --check-config --config router/examples/local-pixel-cluster.json
+          python3 router/freetpu_router.py --check-config --config router/examples/cloud-tpu-v6e8-high-batch.json
+
+  clean-room-audit:
+    name: Clean-Room & OSS Boundary Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero forbidden binaries or private paths
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad_exts = (".so", ".ko", ".img", ".apk", ".gguf", ".tflite", ".dgc0", ".dmg0")
+          errors = []
+
+          for rel in tracked:
+              p = Path(rel)
+              if p.name.endswith(bad_exts) or ".so." in p.name or rel.endswith(".bin"):
+                  errors.append(f"Forbidden binary file: {rel}")
+                  continue
+              data = p.read_bytes()
+              if data[:4] in (b"\x7fELF", b"TFL3", b"GGUF") or data[4:8] in (b"DGC0", b"DWS0", b"DGD0", b"DMG0"):
+                  errors.append(f"Forbidden binary magic in {rel}")
+                  continue
+              if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                  text = data.decode("utf-8", errors="ignore")
+                  for pat in (r"/" + r"Users/", r"saari" + r"-co", r"ro\.boot\.hw\." + r"soc\.id", r"file" + r"://"):
+                      if re.search(pat, text):
+                          errors.append(f"Forbidden pattern {pat!r} in {rel}")
+
+          if errors:
+              for e in errors:
+                  print("ERROR:", e)
+              sys.exit(1)
+          print(f"Clean-room audit PASSED across {len(tracked)} tracked files.")
+          PY
