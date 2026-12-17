@@ -42,6 +42,7 @@ from router.config import (  # noqa: E402
     validate_http_url,
 )
 from router.freetpu_router import (  # noqa: E402
+    BackendState,
     FreeTPURouterServer,
     MAX_RR_CURSORS,
     _MemoryBudgetExceededError,
@@ -11564,6 +11565,96 @@ asyncio.run(main())
             )
             self.assertEqual(st, 200, f"expected alias {requested_model!r} to route")
             self.assertEqual(hdrs.get("x-freetpu-backend"), "llama-alias-b")
+
+    def test_effective_models_falls_back_to_configured_ids_on_empty_discovery(
+        self,
+    ) -> None:
+        def _state(
+            models: List[str],
+            *,
+            discover: bool,
+            discovered: List[str],
+            succeeded: bool,
+        ) -> BackendState:
+            state = BackendState(
+                config=BackendConfig(
+                    id="b",
+                    base_url="http://127.0.0.1:9/v1",
+                    models=models,
+                    discover_models=discover,
+                )
+            )
+            state.discovered_models = discovered
+            state.discovery_succeeded = succeeded
+            return state
+
+        empty_discovery = _state(
+            ["qwen3-32b"], discover=True, discovered=[], succeeded=True
+        )
+        self.assertEqual(empty_discovery.effective_models(), ["qwen3-32b"])
+        self.assertTrue(empty_discovery.supports_model("qwen3-32b"))
+
+        wildcard = _state(["*"], discover=True, discovered=[], succeeded=True)
+        self.assertEqual(wildcard.effective_models(), ["*"])
+        self.assertTrue(wildcard.supports_model("anything"))
+
+        no_configured = _state([], discover=True, discovered=[], succeeded=True)
+        self.assertEqual(no_configured.effective_models(), [])
+        self.assertFalse(no_configured.supports_model("qwen3-32b"))
+
+        populated = _state(
+            ["qwen3-32b"], discover=True, discovered=["llama-3-8b"], succeeded=True
+        )
+        self.assertEqual(populated.effective_models(), ["llama-3-8b"])
+        self.assertFalse(populated.supports_model("qwen3-32b"))
+
+        not_probed = _state(
+            ["qwen3-32b"], discover=True, discovered=[], succeeded=False
+        )
+        self.assertEqual(not_probed.effective_models(), ["qwen3-32b"])
+
+        discovery_disabled = _state(
+            ["qwen3-32b"], discover=False, discovered=["llama-3-8b"], succeeded=True
+        )
+        self.assertEqual(discovery_disabled.effective_models(), ["qwen3-32b"])
+
+    def test_backend_with_empty_models_response_still_serves_configured_model(
+        self,
+    ) -> None:
+        backend = self._track(_MockOpenAIBackend("tpu-v6e8", []))
+        cfg = RouterConfig(
+            host="127.0.0.1",
+            port=0,
+            backends=[
+                BackendConfig(
+                    id="tpu-v6e8",
+                    base_url=backend.base_url,
+                    models=["qwen3-32b"],
+                    discover_models=True,
+                )
+            ],
+        )
+        router = self._track(create_router_server(cfg, probe_on_start=True))
+        rport = router.server_address[1]
+
+        st, _, body = _http_request(rport, "GET", "/health")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["healthy_backends"], 1)
+
+        st, _, body = _http_request(rport, "GET", "/v1/models")
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [entry["id"] for entry in json.loads(body)["data"]], ["qwen3-32b"]
+        )
+
+        st, hdrs, _ = _http_request(
+            rport,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": "qwen3-32b", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("x-freetpu-backend"), "tpu-v6e8")
 
     def test_bearer_auth_rejects_zero_resolved_tokens_at_check_config_and_hook_init(
         self,

@@ -1882,9 +1882,10 @@ class BackendState:
             self.unhealthy_reason = "tpu_readiness_pending"
 
     def effective_models(self) -> List[str]:
+        """Return servable model IDs, falling back to configured IDs when discovery is empty."""
         if self.config.discover_models and self.discovery_succeeded:
-            if "*" in self.config.models and not self.discovered_models:
-                return ["*"]
+            if not self.discovered_models and self.config.models:
+                return list(self.config.models)
             return list(self.discovered_models)
         return list(self.config.models)
 
